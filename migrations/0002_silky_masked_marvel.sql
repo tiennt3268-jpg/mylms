@@ -1,0 +1,2 @@
+CREATE UNIQUE INDEX `roster_course_email_unique` ON `course_roster` (`course_id`,`email`);--> statement-breakpoint
+CREATE UNIQUE INDEX `roster_course_student_unique` ON `course_roster` (`course_id`,`student_id`);

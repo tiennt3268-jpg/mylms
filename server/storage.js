@@ -11,7 +11,7 @@ export function openStorage(client) {
   });
   const DB = {
     prepare: sql => statement(sql),
-    batch: statements => client.batch(statements.map(({ sql, args }) => ({ sql, args })), 'write')
+    batch: async statements => (await client.batch(statements.map(({ sql, args }) => ({ sql, args })), 'write')).map(r => ({ meta: { changes: r.rowsAffected } }))
   };
 
   const readPart = async (key, part) =>

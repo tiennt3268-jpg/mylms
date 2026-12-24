@@ -121,3 +121,72 @@ test('a SCORM link opens only its own package and is not a session', async () =>
   assert.equal((await call(asset.replace('/one/', '/two/'))).status, 401);
   assert.equal((await call('member/bootstrap', { cookie: 'mylms_session=' + launch.split('/')[3] })).status, 401);
 });
+
+test('a class with approval on admits students only after the owner approves', async () => {
+  const teacher = await signIn('owner', 'owner@ueh.edu.vn'), other = await signIn('rival', 'rival@ueh.edu.vn');
+  const an = await signIn('an', 'an@st.ueh.edu.vn'), binh = await signIn('binh', 'binh@st.ueh.edu.vn');
+  const publish = approval => call('member/courses', { cookie: teacher, json: { courses: [{ id: 'ap', name: 'IB', code: 'IBS', approval }] } });
+  const open = cookie => call('member/class-assignments?courseId=ap', { cookie });
+  const decide = (cookie, userIds, approve) => call('member/join-requests', { cookie, json: { courseId: 'ap', userIds, approve } });
+  await publish(true);
+
+  for (const cookie of [an, binh, an]) assert.equal((await call('member/enroll', { cookie, json: { courseId: 'ap' } })).data.pending, true);
+  assert.equal((await open(an)).status, 403);
+  assert.deepEqual((await call('member/bootstrap', { cookie: an })).data.pendingCourseIds, ['ap']);
+  assert.equal((await call('member/bootstrap', { cookie: teacher })).data.courses.find(c => c.id === 'ap').joinRequests, 2);
+
+  for (const cookie of [an, other]) {
+    assert.equal((await decide(cookie, ['an'], true)).status, 403);
+    assert.equal((await call('member/join-requests?courseId=ap', { cookie })).status, 403);
+  }
+  assert.deepEqual((await call('member/join-requests?courseId=ap', { cookie: teacher })).data.requests.map(r => r.id), ['an', 'binh']);
+  assert.equal((await decide(teacher, ['an', 'stranger'], true)).data.handled, 1);
+  assert.equal((await decide(teacher, ['binh', 'an'], false)).data.handled, 1);
+  assert.equal((await open(an)).status, 200);
+  assert.equal((await open(binh)).status, 403);
+  assert.equal((await call('member/join-requests?courseId=ap', { cookie: teacher })).data.requests.length, 0);
+  assert.equal((await call('member/enroll', { cookie: an, json: { courseId: 'ap' } })).data.enrolled, true);
+
+  assert.equal((await call('member/remove-member', { cookie: other, json: { courseId: 'ap', email: 'an@st.ueh.edu.vn' } })).status, 403);
+  assert.equal((await call('member/remove-member', { cookie: teacher, json: { courseId: 'ap', email: 'an@st.ueh.edu.vn' } })).status, 200);
+  await call('member/bootstrap', { cookie: an });
+  assert.equal((await open(an)).status, 403);
+
+  await call('member/enroll', { cookie: binh, json: { courseId: 'ap' } });
+  await publish(false);
+  assert.equal((await call('member/enroll', { cookie: binh, json: { courseId: 'ap' } })).data.enrolled, true);
+  assert.equal((await call('member/delete-course', { cookie: teacher, json: { courseId: 'ap', confirmCode: 'IBS' } })).data.deleted, true);
+});
+
+test('questions stay secret until opening time, and a one-time submission is final', async () => {
+  const teacher = await signIn('examiner', 'examiner@ueh.edu.vn'), student = await signIn('chi', 'chi@st.ueh.edu.vn');
+  await call('member/courses', { cookie: teacher, json: { courses: [{ id: 'ex', name: 'Exam', code: 'EX' }] } });
+  await call('member/enroll', { cookie: student, json: { courseId: 'ex' } });
+  const vietnamTime = minutes => new Date(Date.now() + (7 * 60 + minutes) * 6e4).toISOString().slice(0, 16);
+  const save = extra => call('member/class-assignments', { cookie: teacher, json: { courseId: 'ex', assignments: [
+    { id: 'final', title: 'Final', kind: 'mcq', status: 'published', body: 'secret case', singleSubmission: true, questions: [{ text: 'secret question', options: ['a', 'b'], correct: 1 }], ...extra },
+    { id: 'report', title: 'Report', kind: 'essay', status: 'published', singleSubmission: true, questions: ['Write'] }
+  ] } });
+  const submit = answer => call('member/submit-assignment', { cookie: student, json: { assignmentId: 'final', answers: [answer] } });
+
+  assert.equal((await save({ openAt: vietnamTime(60), deadline: vietnamTime(30) })).status, 400);
+  assert.equal((await save({ openAt: vietnamTime(60) })).status, 200);
+  const early = await Promise.all(['class-assignments?courseId=ex', 'class-assignment?assignmentId=final', 'search?q=secret'].map(path => call('member/' + path, { cookie: student })));
+  for (const { bytes } of early) assert.equal(bytes.includes('secret'), false);
+  assert.equal(early[0].data.assignments.find(a => a.id === 'final').title, 'Final');
+  assert.equal((await submit('1')).status, 403);
+
+  await save({ openAt: vietnamTime(-5) });
+  assert.equal((await call('member/class-assignment?assignmentId=final', { cookie: student })).data.assignment.questions[0].text, 'secret question');
+  const attempts = await Promise.all([submit('0'), submit('0')]);
+  assert.deepEqual(attempts.map(r => r.status).sort(), [200, 409]);
+  assert.equal((await submit('1')).status, 409);
+  assert.equal((await call('member/class-submissions?assignmentId=final', { cookie: teacher })).data.submissions[0].submission.score, 0);
+
+  const upload = id => call(`member/classwork-file?assignmentId=${id}&kind=submission&fileId=f`, { cookie: student, body: 'work' });
+  const { serverKey } = (await upload('report')).data;
+  await call('member/submit-assignment', { cookie: student, json: { assignmentId: 'report', answers: ['x'], files: [{ id: 'f', name: 'a.txt', serverKey }] } });
+  assert.equal((await upload('report')).status, 409);
+  await save({ singleSubmission: false, deadline: vietnamTime(-1) });
+  assert.equal((await upload('final')).status, 400);
+});

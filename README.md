@@ -21,6 +21,12 @@ Nếu chọn vùng khác cho Turso, đổi `regions` trong `vercel.json` sang v�
 
 Muốn đổi quy tắc, sửa hàm `roleFor` trong `server/app.js`.
 
+## Ghi danh và thi
+
+- **Duyệt ghi danh:** khi tạo lớp hoặc trong *Configure class*, bật *Students need my approval to join this class*. Yêu cầu nằm ở thẻ *Join requests*. Không bật thì sinh viên vào lớp ngay. Sinh viên có trong danh sách Excel của lớp được vào thẳng, không cần duyệt.
+- **Xoá sinh viên khỏi lớp:** *Class members → Edit → Remove from class*. Bài đã nộp vẫn được giữ.
+- **Bài thi:** trong form bài tập, đặt *Opens at* để giấu câu hỏi tới giờ mở, và bật *Accept one submission only* để mỗi sinh viên (hoặc mỗi nhóm, nếu là bài nhóm) chỉ nộp một lần. Mọi giờ đều là giờ Việt Nam.
+
 ## Cấu trúc
 
 - `public/`: giao diện

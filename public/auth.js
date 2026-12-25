@@ -1,12 +1,14 @@
 let signInReason='';
 function authStatus(text){const status=document.querySelector('#sign-in-status');if(status)status.textContent=text}
 
-loginPage=()=>`<div class="login-shell"><div class="login-accent">MyLMS</div><section class="login-box"><h2>Sign in</h2><p>Use your UEH Google account.</p><div id="google-button"></div><p id="sign-in-status" class="auth-status" role="status">${esc(signInReason)}</p></section></div>`;
+loginPage=()=>examToken?`<div class="login-shell"><div class="login-accent">MyLMS</div><section class="login-box"><h2>Exam</h2><p id="sign-in-status" class="auth-status" role="status">Opening your exam…</p><p class="exam-close" hidden>${closeSebLink}</p></section></div>`:`<div class="login-shell"><div class="login-accent">MyLMS</div><section class="login-box"><h2>Sign in</h2><p>Use your UEH Google account.</p><div id="google-button"></div><p id="sign-in-status" class="auth-status" role="status">${esc(signInReason)}</p></section></div>`;
 
 async function openSession(){
   try{
+    const linkError=examToken?await enterExam():'';
     const response=await fetch('/api/auth/session',{cache:'no-store'}),data=await response.json();
     if(!response.ok)throw Error(data.error);
+    if(examToken&&!data.user?.exam){authStatus(linkError);$('.exam-close').hidden=false;return}
     if(data.user)return startSession(data.user);
     await showGoogleButton(data.clientId);
   }catch(error){authStatus(error.message)}
@@ -14,7 +16,9 @@ async function openSession(){
 function startSession(user){
   // Each account has its own browser storage, so people sharing a computer never see each other's drafts.
   if(localStorage.getItem('mylms-user')!==user.sub){localStorage.setItem('mylms-user',user.sub);location.reload();return}
-  signInReason='';session=user;render();
+  signInReason='';session=user;
+  if(user.exam)route={page:'assignment',classId:user.exam.classId,assignmentId:user.exam.id};
+  render();
 }
 async function showGoogleButton(clientId){
   if(!window.google?.accounts?.id)await new Promise((resolve,reject)=>{const script=document.createElement('script');script.src='https://accounts.google.com/gsi/client';script.onload=resolve;script.onerror=()=>reject(Error('Google sign-in could not load. Check your connection and reload the page.'));document.head.append(script)});

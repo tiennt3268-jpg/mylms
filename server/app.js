@@ -4,9 +4,11 @@ import { memberResponse } from './members.js';
 import { handleResources } from './resources.js';
 import { handleClasswork } from './classwork.js';
 import { handleExtendedMember } from './rosters.js';
+import { provesSeb, sebExam } from './seb.js';
 
 const cookieName = 'mylms_session', sessionHours = 12;
 const maxPart = 4 * 1024 * 1024, maxParts = 5;
+const examPaths = new Set(['bootstrap', 'class-assignments', 'class-assignment', 'classwork-file', 'submit-assignment', 'upload-part'].map(path => '/api/member/' + path));
 
 export function roleFor(email) {
   if (/^[^\s@]+@st\.ueh\.edu\.vn$/.test(email)) return 'student';
@@ -19,13 +21,13 @@ export function createApp({ storage, googleKeys, clientId, secret }) {
   const sessionKey = createHash('sha256').update('mylms-session:' + secret).digest();
   const cookie = (value, maxAge) => `${cookieName}=${value}; Path=/api; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 
-  // purpose keeps a SCORM link from working as a session, or for another package.
-  const createToken = (user, purpose) => new SignJWT(user).setProtectedHeader({ alg: 'HS256' })
-    .setAudience(purpose).setExpirationTime(sessionHours + 'h').sign(sessionKey);
+  // purpose keeps a SCORM or exam link from working as a session, or for another package.
+  const createToken = (user, purpose, lifetime = sessionHours + 'h') => new SignJWT(user).setProtectedHeader({ alg: 'HS256' })
+    .setAudience(purpose).setExpirationTime(lifetime).sign(sessionKey);
   async function readToken(token, purpose) {
     try {
-      const { payload: { sub, email, name, role } } = await jwtVerify(token, sessionKey, { algorithms: ['HS256'], audience: purpose });
-      return { sub, email, name, role };
+      const { payload: { aud, exp, ...user } } = await jwtVerify(token, sessionKey, { algorithms: ['HS256'], audience: purpose });
+      return user;
     } catch { return null; }
   }
   const currentUser = request => readToken(request.headers.get('cookie')?.match(/(?:^|;\s*)mylms_session=([^;]+)/)?.[1], 'session');
@@ -89,6 +91,31 @@ export function createApp({ storage, googleKeys, clientId, secret }) {
     return member(new Request(url.origin + '/api/member/scorm/' + [materialId, ...file].join('/') + url.search), user);
   }
 
+  // The student starts an exam in their usual browser. SEB then gets a file whose start page signs them in for that exam only.
+  async function launchExam(request, user) {
+    const response = await member(request, user);
+    if (!response.ok) return response;
+    const { exam, quit } = await response.json(), { origin } = new URL(request.headers.get('origin'));
+    const file = origin + '/api/seb/exam/' + await createToken({ ...user, exam, quit, origin }, 'exam', '15m');
+    return memberResponse({ file, link: file.replace(/^http/, 'seb') });
+  }
+  async function examFile(token) {
+    const claims = await readToken(token, 'exam');
+    if (!claims) return memberResponse({ error: 'This exam link has expired. Start the exam again from MyLMS.' }, 410);
+    return new Response(sebExam(claims, token).file, { headers: {
+      'Content-Type': 'application/seb', 'Content-Disposition': 'attachment; filename="MyLMS-exam.seb"', 'Cache-Control': 'no-store'
+    } });
+  }
+  async function enterExam(request) {
+    const { token } = await request.json(), claims = await readToken(token, 'exam');
+    if (!claims) return memberResponse({ error: 'This exam link has expired. Close Safe Exam Browser and start the exam again from MyLMS.' }, 401);
+    const { quit, ...user } = claims, session = { ...user, configKey: sebExam(claims, token).configKey };
+    if (!provesSeb(request, session)) return memberResponse({ error: 'Open this exam in Safe Exam Browser.' }, 403);
+    const response = memberResponse({ entered: true });
+    response.headers.set('Set-Cookie', cookie(await createToken(session, 'session'), sessionHours * 3600));
+    return response;
+  }
+
   async function member(request, user) {
     return await handleResources(request, storage, user)
       || await handleClasswork(request, storage, user)
@@ -97,21 +124,30 @@ export function createApp({ storage, googleKeys, clientId, secret }) {
 
   async function route(request) {
     const { pathname, searchParams } = new URL(request.url);
-    if (request.method !== 'GET') {
+    if (!['GET', 'HEAD'].includes(request.method)) {
       const origin = request.headers.get('origin');
       if (!URL.canParse(origin) || new URL(origin).host !== request.headers.get('host')) return memberResponse({ error: 'Request blocked.' }, 403);
     }
-    if (pathname === '/api/auth/session') return memberResponse({ user: await currentUser(request), clientId });
+    if (pathname === '/api/auth/session') {
+      const { configKey, origin, ...user } = await currentUser(request) || {};
+      return memberResponse({ user: user.sub ? user : null, clientId });
+    }
     if (pathname === '/api/auth/google' && request.method === 'POST') return signIn(request);
     if (pathname === '/api/auth/signout' && request.method === 'POST') {
       const response = memberResponse({ signedOut: true });
       response.headers.set('Set-Cookie', cookie('', 0));
       return response;
     }
+    if (pathname === '/api/seb/enter' && request.method === 'POST') return enterExam(request);
+    if (pathname.startsWith('/api/seb/exam/')) return examFile(pathname.slice('/api/seb/exam/'.length));
+    if (pathname === '/api/seb/quit') return new Response('You can close this window.');
     if (pathname.startsWith('/api/scorm/') && request.method === 'GET') return scormFile(new URL(request.url));
     if (!pathname.startsWith('/api/member/')) return memberResponse({ error: 'Not found.' }, 404);
     const user = await currentUser(request);
     if (!user) return memberResponse({ error: 'Please sign in.' }, 401);
+    if (user.exam && !examPaths.has(pathname)) return memberResponse({ error: 'This is not available during an exam.' }, 403);
+    if (user.exam && !provesSeb(request, user)) return memberResponse({ error: 'Open this exam in Safe Exam Browser.' }, 403);
+    if (pathname === '/api/member/seb-launch' && request.method === 'POST') return launchExam(request, user);
     if (pathname === '/api/member/upload-part' && request.method === 'POST') return savePart(request, user, searchParams);
     if (pathname === '/api/member/material-file' && searchParams.get('launch') === '1') return launchScorm(request, user);
     const uploadId = request.headers.get('x-upload-id');

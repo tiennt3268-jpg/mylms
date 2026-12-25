@@ -1,5 +1,6 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -189,4 +190,73 @@ test('questions stay secret until opening time, and a one-time submission is fin
   assert.equal((await upload('report')).status, 409);
   await save({ singleSubmission: false, deadline: vietnamTime(-1) });
   assert.equal((await upload('final')).status, 400);
+});
+
+test('an exam that requires Safe Exam Browser opens only there, and only that exam', async () => {
+  const teacher = await signIn('proctor', 'proctor@ueh.edu.vn'), student = await signIn('dung', 'dung@st.ueh.edu.vn');
+  await call('member/courses', { cookie: teacher, json: { courses: [{ id: 'seb', name: 'SEB', code: 'SEB' }] } });
+  await call('member/enroll', { cookie: student, json: { courseId: 'seb' } });
+  const vietnamTime = minutes => new Date(Date.now() + (7 * 60 + minutes) * 6e4).toISOString().slice(0, 16);
+  const save = extra => call('member/class-assignments', { cookie: teacher, json: { courseId: 'seb', assignments: [
+    { id: 'locked', title: 'Locked', kind: 'mcq', status: 'published', requireSeb: true, sebQuitPassword: 'leave-now', deadline: vietnamTime(60), questions: [{ text: 'secret question', options: ['a', 'b'], correct: 1 }], ...extra },
+    { id: 'homework', title: 'Homework', kind: 'essay', status: 'published', questions: ['Write'] }
+  ] } });
+  const submit = options => call('member/submit-assignment', { json: { assignmentId: 'locked', answers: ['1'] }, ...options });
+  const read = (id, options) => call('member/class-assignment?assignmentId=' + id, options);
+
+  assert.equal((await save({ deadline: '' })).status, 400);
+  assert.equal((await save({ sebQuitPassword: ' ' })).status, 400);
+  assert.equal((await save({ kind: 'essay', format: 'file', questions: ['Upload'] })).status, 400);
+  assert.equal((await save()).status, 200);
+
+  // The usual browser shows neither the questions nor the quit password, and cannot submit.
+  const list = await call('member/class-assignments?courseId=seb', { cookie: student });
+  assert.equal(list.data.assignments.find(a => a.id === 'locked').requireSeb, true);
+  for (const { bytes } of [list, await call('member/search?q=secret', { cookie: student })]) assert.doesNotMatch(bytes.toString(), /secret|leave-now/);
+  assert.equal((await read('locked', { cookie: student })).status, 403);
+  assert.equal((await submit({ cookie: student })).status, 403);
+
+  assert.equal((await call('member/seb-launch', { cookie: teacher, json: { assignmentId: 'locked' } })).status, 400);
+  assert.equal((await call('member/seb-launch', { cookie: student, json: { assignmentId: 'homework' } })).status, 400);
+  const { data: { file, link } } = await call('member/seb-launch', { cookie: student, json: { assignmentId: 'locked' } });
+  assert.equal(link, file.replace('https://', 'sebs://'));
+  const examFile = (await call(file.slice((origin + '/api/').length))).bytes.toString();
+  assert.doesNotMatch(examFile, /leave-now/);
+  const setting = name => examFile.match(new RegExp(`<key>${name}</key><string>([^<]*)`))[1];
+
+  // Safe Exam Browser: read the file, compute its Config Key, open the start page.
+  const settings = Object.fromEntries([...examFile.matchAll(/<key>(\w+)<\/key><(?:(true|false)\/|(?:string|integer)>([^<]*))/g)]
+    .map(([, key, flag, text]) => [key, flag ? flag === 'true' : key === 'sebConfigPurpose' ? Number(text) : text]));
+  const sorted = Object.fromEntries(Object.entries(settings).sort(([a], [b]) => a.localeCompare(b)));
+  const sha256 = text => createHash('sha256').update(text).digest('hex'), configKey = sha256(JSON.stringify(sorted));
+  const token = setting('startURL').split('#seb=')[1];
+  const page = { 'x-mylms-seb': sha256(origin + '/' + configKey) };
+  const refused = await call('seb/enter', { json: { token } }); // the exam link opened in another browser
+  assert.equal(refused.status, 403);
+  assert.equal(refused.cookie, null);
+  const entered = await call('seb/enter', { json: { token }, headers: page }), exam = entered.cookie.split(';')[0];
+  assert.deepEqual((await call('auth/session', { cookie: exam })).data.user.exam, { id: 'locked', classId: 'seb' });
+
+  assert.equal((await read('locked', { cookie: exam })).status, 403); // the exam session copied to another browser
+  assert.equal((await read('locked', { cookie: exam, headers: { 'x-mylms-seb': sha256(origin + '/') } })).status, 403);
+  assert.equal((await read('locked', { cookie: student, headers: page })).status, 403);
+  const opened = await read('locked', { cookie: exam, headers: page });
+  assert.equal(opened.data.assignment.questions[0].text, 'secret question');
+  assert.doesNotMatch(opened.bytes.toString(), /leave-now/);
+  const address = origin + '/api/member/class-assignment?assignmentId=locked';
+  assert.equal((await read('locked', { cookie: exam, headers: { 'x-safeexambrowser-configkeyhash': sha256(address + configKey) } })).status, 200);
+
+  // Nothing but the exam is available there.
+  assert.equal((await read('homework', { cookie: exam, headers: page })).status, 403);
+  assert.equal((await call('member/materials?courseId=seb', { cookie: exam, headers: page })).status, 403);
+  assert.deepEqual((await call('member/class-assignments?courseId=seb', { cookie: exam, headers: page })).data.assignments.map(a => a.id), ['locked']);
+  assert.equal((await submit({ cookie: exam, headers: page })).status, 200);
+  assert.equal((await call('member/class-submissions?assignmentId=locked', { cookie: teacher })).data.submissions[0].submission.score, 10);
+
+  // A session is not an exam link, an exam link is not a session, and the exam opens normally after its due date.
+  assert.equal((await call('seb/enter', { json: { token: student.split('=')[1] } })).status, 401);
+  assert.equal((await call('member/bootstrap', { cookie: 'mylms_session=' + token })).status, 401);
+  await save({ deadline: vietnamTime(-1) });
+  assert.equal((await read('locked', { cookie: student })).status, 200);
+  assert.equal((await call('member/seb-launch', { cookie: student, json: { assignmentId: 'locked' } })).status, 400);
 });
